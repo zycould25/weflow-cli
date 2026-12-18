@@ -18,17 +18,24 @@ export type AccountPick =
  * @param requested  用户显式指定的账号（`--account`），可给目录名或其中的 wxid 前缀
  */
 export function pickAccount(candidates: string[], requested?: string | null): AccountPick {
-  if (candidates.length === 0) return { kind: 'ambiguous', candidates }
-  if (candidates.length === 1) return { kind: 'one', wxid: candidates[0] }
-
   const want = (requested || '').trim()
-  if (!want) return { kind: 'ambiguous', candidates }
+  if (!want) {
+    return candidates.length === 1
+      ? { kind: 'one', wxid: candidates[0] }
+      : { kind: 'ambiguous', candidates }
+  }
+
+  const selected = (wxid: string): AccountPick => ({
+    kind: candidates.length === 1 ? 'one' : 'chosen', wxid,
+  })
 
   // 允许三种写法：完整目录名、大小写不同的完整名、以及"前缀能唯一确定"的 wxid
-  const lower = candidates.map(c => c.toLowerCase())
-  const exact = lower.indexOf(want.toLowerCase())
-  if (exact >= 0) return { kind: 'chosen', wxid: candidates[exact] }
+  const exact = candidates.filter(c => c === want)
+  if (exact.length === 1) return selected(exact[0])
+  const caseInsensitive = candidates.filter(c => c.toLowerCase() === want.toLowerCase())
+  if (caseInsensitive.length === 1) return selected(caseInsensitive[0])
+  if (caseInsensitive.length > 1) return { kind: 'unknown-account', candidates }
   const prefixed = candidates.filter(c => c.toLowerCase().startsWith(want.toLowerCase()))
-  if (prefixed.length === 1) return { kind: 'chosen', wxid: prefixed[0] }
+  if (prefixed.length === 1) return selected(prefixed[0])
   return { kind: 'unknown-account', candidates }
 }

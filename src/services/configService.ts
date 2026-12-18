@@ -289,7 +289,7 @@ export class ConfigService {
   /** 最近一次保存的失败原因（null=成功）。见 save()：静默失败会变成假成功。 */
   private lastSaveError: Error | null = null
 
-  set<K extends keyof CliConfig>(key: K, value: CliConfig[K]): void {
+  set<K extends keyof CliConfig>(key: K, value: CliConfig[K], persist = true): void {
     if (ENCRYPTED_KEYS.has(key) && typeof value === 'string' && value) {
       this.config[key] = this.lockEncrypt(value) as CliConfig[K]
     } else if ((key === 'dbPath' || key === 'dbPath3x' || key === 'ntDbPath') && typeof value === 'string') {
@@ -297,6 +297,8 @@ export class ConfigService {
     } else {
       this.config[key] = value
     }
+    // Initialization's missing-key simulation must keep account changes local to this process.
+    if (!persist) return
     this.dirty.add(key)
     this.save()
     if (this.lastSaveError) {

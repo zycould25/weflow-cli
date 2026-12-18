@@ -180,6 +180,8 @@ Query sessions, contacts, messages, favorites, Moments cache, and exports. HTML 
 
 ### Initialization
 
+**多账号初始化修复**（2026-12-18）：显式 `init --account` 会重新核对目标账号。切换账号时清除旧账号绑定的数据库路径和密钥字段，保留按盐索引的共享密钥表。已有密钥的账号可以补齐消息库和联系人库配置，并通过连接检查恢复使用。macOS 扫描仅处理选中账号的数据库及打开这些库的唯一微信进程，保存时同步补齐路径。预览不执行扫描，账号不存在或有歧义时不修改账号配置。验证采用合成双账号目录和模拟进程，不使用真实账号作为测试夹具。
+
 Verify and reuse existing local database access by default; refresh only when needed. Missing-key tests can run without changing saved configuration. Data-root discovery asks the **running client** first (its command line carries `--wechat-files-path`; the other two routes guess from the folder name) and reports which source won; a hint still has to pass the same structural check.
 
 **`weflow-cli setup` (2026-10-23)** builds a managed venv at `~/.weflow-cli/venv` and installs requirements into it; `getPythonCommand()` prefers that venv whenever it exists and passes the `import sqlcipher3` probe, falling back to the previous PATH order when it does not. On Windows the source package `sqlcipher3` is substituted with the prebuilt `sqlcipher3-wheels` (same import name; `sqlcipher3-binary` has **no Windows wheels at all** - measured 2026-10-23, pip reports `No matching distribution`). Two-phase like everything mutating (`--dry-run` plan, `--yes` to execute), pip retried once on transient network failure, and the run verifies `import sqlcipher3` plus that the runtime actually prefers the venv. End-to-end verified on this machine in a redirected HOME (2026-10-23): create venv → 8 packages → import OK → `getPythonCommand()` points at the venv.

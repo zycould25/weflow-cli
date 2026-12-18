@@ -3,8 +3,8 @@ import { Command } from 'commander'
 import type { AvatarResult, DraftReplyResult, ExtrasResult, GraphResult, LedgerResult } from '../src/types/pythonOutputs.js'
 import chalk from 'chalk'
 import inquirer from 'inquirer'
-import { basename, join } from 'path'
-import { existsSync, readFileSync, statSync, writeFileSync } from 'fs'
+import { basename, join, resolve, sep } from 'path'
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'fs'
 import { homedir } from 'os'
 import { SYNC_SCHEMA, SYNC_SOURCE, syncStateStore } from '../src/services/syncState.js'
 import { SyncRangeRequiredError, runSync } from '../src/services/syncService.js'
@@ -16,6 +16,7 @@ import { keyService } from '../src/core/keyService.js'
 import { NtCore } from '../src/core/ntCore.js'
 import { configService } from '../src/services/configService.js'
 import { mergeKeyMap, ntPathsFromScan } from '../src/utils/keyMapMerge.js'
+import { buildAccountSelectionPatch } from '../src/utils/accountConfig.js'
 import { redactForReport } from '../src/services/diagnosticReport.js'
 import { nextSteps, renderDiagnosticReport } from '../src/services/diagnosticReport.js'
 import { chatService } from '../src/services/chatService.js'
@@ -775,13 +776,23 @@ program
       console.log(chalk.gray('测试失败不会清除磁盘上的现有密钥配置。\n'))
     }
 
-    if (!opts.refresh && !opts.path && !opts.testMissingKeys && configService.isConfigured()) {
-      const existingConnection = await chatService.connect()
-      if (existingConnection.success) {
-        console.log(chalk.green('✓ 已验证现有本地配置可用，跳过密钥捕获。'))
-        console.log(chalk.gray('  可直接运行 weflow-cli sessions、messages 等命令。'))
-        console.log(chalk.gray('  仅在微信迁移、切换账号或访问失败后运行 weflow-cli init --refresh。'))
-        return
+    if (!opts.refresh && !opts.path && !opts.account && !opts.testMissingKeys && configService.isConfigured()) {
+      const legacy = configService.get('dataVersion') === '3.x'
+      const configuredPath = configService.get('dbPath')
+      const root = configuredPath ? dbPathService.resolveDataRoot(configuredPath) : null
+      const selected = configService.get('wxid')
+      const selectedExists = root && selected && basename(selected) === selected
+        && selected !== '.' && selected !== '..' && existsSync(join(root, selected))
+      if (legacy || selectedExists) {
+        if (!legacy && root) applyAccountSelection(root, selected)
+        applySavedAccountKeys()
+        const existingConnection = await chatService.connect()
+        if (existingConnection.success) {
+          console.log(chalk.green('✓ 已验证现有本地配置可用，跳过密钥捕获。'))
+          console.log(chalk.gray('  可直接运行 weflow-cli sessions、messages 等命令。'))
+          console.log(chalk.gray('  切换账号可运行 weflow-cli init --account <账号目录名>。'))
+          return
+        }
       }
       console.log(chalk.yellow('  已发现现有配置，但无法验证数据库访问；继续重新初始化。'))
     }
@@ -898,8 +909,6 @@ program
       const howFound = detected.source === 'client' ? '（客户端自己报的）'
         : detected.source === 'scan' ? '（全盘扫描找到的）' : ''
       console.log(chalk.green(redactForReport(`✓ 检测到数据目录: ${detected.path}${howFound}`)))
-      configService.set('dbPath', detected.path)
-      configService.set('dataVersion', '4.x')
 
       // Step 2: 扫描账号
       console.log(chalk.yellow('\n步骤 2/3: 扫描微信账号...'))
@@ -913,7 +922,11 @@ program
       // 多账号时必须**显式**选（issue #23）：目录顺序来自 readdir，取第一个既不稳定也不可解释，
       // 而这里选错等于把别人的聊天记录当成自己的读。
       const { pickAccount } = await import('../src/utils/accountSelect.js')
-      const pick = pickAccount(wxids.map((w) => w.wxid), (opts as any).account)
+      const pathAccount = opts.path
+        ? accountFromExplicitPath(detected.path, wxids.map((w) => w.wxid), opts.path)
+        : undefined
+      const requested = opts.account || pathAccount || (!opts.path ? configService.get('wxid') : undefined)
+      const pick = pickAccount(wxids.map((w) => w.wxid), requested)
       if (pick.kind === 'ambiguous') {
         for (const w of wxids) {
           const nickname = w.nickname ? ` (${w.nickname})` : ''
@@ -925,8 +938,12 @@ program
         process.exit(1)
       }
       if (pick.kind === 'unknown-account') {
-        console.log(chalk.red(`✗ 没有找到账号 ${String((opts as any).account)}`))
+        console.log(chalk.red('✗ 指定的账号不存在或前缀匹配多个账号'))
         for (const w of wxids) console.log(redactForReport(`   ${w.wxid}`))
+        process.exit(1)
+      }
+      if (pathAccount && pick.wxid !== pathAccount) {
+        console.log(chalk.red('✗ --path 与 --account 指向不同账号，请保持一致'))
         process.exit(1)
       }
       const selectedWxid = wxids.find((w) => w.wxid === pick.wxid)!
@@ -935,7 +952,16 @@ program
         const nickname = w.nickname ? ` (${w.nickname})` : ''
         console.log(redactForReport(`${marker}${w.wxid}${nickname}`))
       }
-      configService.set('wxid', selectedWxid.wxid)
+      applyAccountSelection(detected.path, selectedWxid.wxid, !opts.testMissingKeys)
+      if (!opts.refresh && !opts.testMissingKeys && !opts.passphrase && !process.env.WEFLOW_PASSPHRASE) {
+        if (applySavedAccountKeys() > 0) {
+          const existingConnection = await chatService.connect()
+          if (existingConnection.success) {
+            console.log(chalk.green('✓ 已验证所选账号的现有密钥和数据库配置，可直接读取聊天记录。'))
+            return
+          }
+        }
+      }
 
       // Step 3: 提取密钥
       console.log(chalk.yellow('\n步骤 3/3: 提取数据库解密密钥...'))
@@ -1818,6 +1844,38 @@ program
   })
 
 // ---- 内存扫描（不注入 DLL、不等数据库打开事件）----
+function accountFromExplicitPath(root: string, candidates: string[], input: string): string | undefined {
+  const explicit = resolve(input.startsWith('~/') ? join(homedir(), input.slice(2)) : input)
+  return candidates.find((account) => {
+    const directory = resolve(root, account)
+    return explicit === directory || explicit.startsWith(directory + sep)
+  })
+}
+
+function applyAccountSelection(dbPath: string, wxid: string, persist = true): void {
+  const previous = configService.get('dbPath')
+  const patch = buildAccountSelectionPatch({
+    dbPath: (previous && dbPathService.resolveDataRoot(previous)) || previous, wxid: configService.get('wxid'),
+    ntDbPath: configService.get('ntDbPath'), contactDbPath: configService.get('contactDbPath'),
+    snsDbPath: configService.get('snsDbPath'), favDbPath: configService.get('favDbPath'),
+  }, dbPath, wxid)
+  for (const key of Object.keys(patch) as Array<keyof typeof patch>) {
+    const value = patch[key]
+    if (value !== undefined) configService.set(key, value, persist)
+  }
+  configService.set('dbPath', dbPath, persist)
+  configService.set('wxid', wxid, persist)
+  configService.set('dataVersion', '4.x', persist)
+}
+
+function applySavedAccountKeys(): number {
+  const dbPath = configService.get('dbPath')
+  const wxid = configService.get('wxid')
+  if (!dbPath || !wxid || configService.get('dataVersion') === '3.x') return 0
+  const keys = mergeKeyMap(configService.get('dbKeyMap'), {})
+  return applyScannedKeys({ ok: true, keys, wxid, dbStorage: join(dbPath, wxid, 'db_storage') })
+}
+
 // 4.x 的连接是常驻的：点开聊天/朋友圈不会再 open 一次，等事件的路径在"没重启过客户端"时
 // 永远等不到（实测 180 秒 1451 次轮询为空）。所以凡是"取密钥"，都先试这条。
 async function scanKeysViaMemory(budgetSec = 120): Promise<any | null> {
@@ -1878,6 +1936,19 @@ function applyScannedKeys(r: any): number {
   if (fill.wxid) configService.set('wxid', fill.wxid)
   if (fill.ntDbPath) configService.set('ntDbPath', fill.ntDbPath)
   if (fill.contactDbPath) configService.set('contactDbPath', fill.contactDbPath)
+  if (!configService.get('ntKey') || !configService.get('ntSalt')) {
+    const messagePath = configService.get('ntDbPath')
+    if (messagePath && existsSync(messagePath)) {
+      try {
+        const salt = readFileSync(messagePath).subarray(0, 16).toString('hex')
+        const key = (r.keys as Record<string, string>)[salt]
+        if (key) {
+          configService.set('ntSalt', salt)
+          configService.set('ntKey', key)
+        }
+      } catch { /* The connection check reports unreadable databases. */ }
+    }
+  }
   // 联系人库走的是 contactKey/contactSalt 这条独立路径，**不查 dbKeyMap**：
   // 少了这两个字段，contacts 与 sessions 的昵称会静默退回成 wxid/群 id。
   if (!configService.get('contactKey') || !configService.get('contactSalt')) {
@@ -1907,6 +1978,7 @@ program
   .option('--save', '与 --scan 一起用：把「盐 → 密钥」写进配置（dbKeyMap），读库时优先使用')
   .option('--time-budget <sec>', '--scan 的扫描时间上限（秒）', '120')
   .option('--scan-macos', 'macOS 专用：按 salt 反推异或掩码定位密钥 blob（4.x，含 4.2.1）')
+  .option('-a, --account <wxid>', 'macOS 扫描时选择账号目录名或唯一前缀，默认沿用已配置账号')
   .option('--yes', '确认启动人工密钥捕获流程')
   .option('--json', '输出机器可读预览；实际捕获必须在交互终端执行')
   .action(async (opts) => {
@@ -1918,6 +1990,21 @@ program
     // macOS 走的是「找异或掩码保护的 blob」这条路（不需要注入、不等开库事件），
     // 所以 --scan-macos 在 darwin 上是**支持**的；其余组合仍按平台门挡住。
     const macScan = !!(opts as any).scanMacos
+    if (macScan && (opts.dryRun || opts.json)) {
+      const preview = {
+        success: Boolean(opts.dryRun), dryRun: Boolean(opts.dryRun), action: 'dbkey.scan-macos',
+        interactiveRequired: true, accountRequested: Boolean(opts.account), saveRequested: Boolean(opts.save),
+        ...(!opts.dryRun ? { code: 'INTERACTIVE_REQUIRED' } : {}),
+      }
+      if (opts.json) console.log(JSON.stringify(preview))
+      else console.log(chalk.cyan('macOS 扫描预览：仅处理选中账号，执行时验证密钥并按 --save 保存配置。'))
+      if (!opts.dryRun) process.exit(1)
+      return
+    }
+    if (opts.account && !macScan) {
+      console.error(chalk.red('--account 需与 --scan-macos 配合使用'))
+      process.exit(1)
+    }
     const dbkeyBlocked = opts.dryRun ? null
       : macScan
         ? (process.platform === 'darwin' ? null
@@ -1936,51 +2023,49 @@ program
       process.exit(1)
     }
     if (macScan) {
-      // macOS：找"被 32 字节掩码保护"的密钥 blob。判据与 Linux/Windows 一致（首页 HMAC）。
+      const configuredPath = configService.get('dbPath')
+      const root = configuredPath ? dbPathService.resolveDataRoot(configuredPath) : null
+      if (!root) {
+        console.error(chalk.red('未配置有效数据目录，请先运行 weflow-cli init --path <数据目录>'))
+        process.exit(1)
+      }
+      const candidates = dbPathService.scanWxidCandidates(root).map((entry) => entry.wxid)
+      const { pickAccount } = await import('../src/utils/accountSelect.js')
+      const pick = pickAccount(candidates, opts.account || configService.get('wxid'))
+      if (pick.kind === 'ambiguous' || pick.kind === 'unknown-account') {
+        console.error(chalk.red('账号选择不明确，请用 --account 指定存在且唯一的账号目录'))
+        process.exit(1)
+      }
+      const storage = join(root, pick.wxid, 'db_storage')
       const { execFile: execFileAsync } = await import('child_process')
       const { promisify: promisifyFn } = await import('util')
-      const argv = [join(resolvePackageRoot(), 'scripts', 'macos_dbkey_scan.py'), '--json']
+      const budget = parseCliInteger(opts.timeBudget, 'time-budget', 5, 900, !!opts.json)
+      const argv = [join(resolvePackageRoot(), 'scripts', 'macos_dbkey_scan.py'), '--json',
+        '--db-storage', storage, '--time-budget', String(budget)]
       try {
-        const { stdout } = await promisifyFn(execFileAsync)('python3', argv, {
-          timeout: 1_800_000, maxBuffer: 16 * 1024 * 1024,
+        const { stdout } = await promisifyFn(execFileAsync)(getPythonCommand(), argv, {
+          timeout: (budget + 60) * 1000, maxBuffer: 16 * 1024 * 1024,
+          env: createPythonProcessEnv({}),
         })
         const line = String(stdout).trim().split(String.fromCharCode(10)).filter((x) => x.trim()).pop() || '{}'
         const r = JSON.parse(line)
         if (!r.ok) {
-          const msg = r.error || '扫描未命中'
-          if (opts.json) console.log(JSON.stringify({ success: false, code: 'DBKEY_SCAN_FAILED', error: msg }))
-          else console.log(chalk.red(`✗ ${msg}`))
+          console.log(chalk.red(`✗ ${r.error || '扫描未命中'}`))
           process.exit(1)
         }
+        if (r.wxid !== pick.wxid || realpathSync(String(r.dbStorage || '')) !== realpathSync(storage)) {
+          throw new Error('扫描结果与所选账号不一致，未保存配置')
+        }
         if (opts.save && r.keys) {
-          const { mergeKeyMap: mergeKeys } = await import('../src/utils/keyMapMerge.js')
-          configService.set('dbKeyMap', JSON.stringify(mergeKeys(configService.get('dbKeyMap'), r.keys)))
-          // 老读库路径（nt_*）只认 ntKey/ntSalt 这一对：把种子库（message_0.db）的
-          // 盐与密钥也补上，这样 `sessions` 不必等下一次改造就能直接读。
-          try {
-            const { readFileSync } = await import('fs')
-            const seedPath = String(r.seed || '')
-            if (seedPath) {
-              const salt = readFileSync(seedPath).subarray(0, 16).toString('hex')
-              const key = r.keys[salt]
-              if (key) {
-                configService.set('ntKey', key)
-                configService.set('ntSalt', salt)
-              }
-            }
-          } catch { /* 补不上也不影响 dbKeyMap */ }
+          applyAccountSelection(root, pick.wxid)
+          applyScannedKeys(r)
         }
-        if (opts.json) {
-          console.log(JSON.stringify({ success: true, ...r }, null, 2))
-          return
-        }
-        console.log(chalk.green(`✓ 拿到 ${r.count} 个库的密钥（共 ${r.dbTotal} 个库）`))
-        if (opts.save) console.log(chalk.gray('  已写入 dbKeyMap；接着跑 `weflow-cli sessions`'))
+        console.log(chalk.green(`✓ 已验证 ${r.count} 个库的密钥（所选账号共 ${r.dbTotal} 个库）`))
+        if (opts.save) console.log(chalk.gray('  已保存所选账号的密钥和数据库路径，可运行 weflow-cli sessions 验证'))
         return
       } catch (e: any) {
         const msg = pythonFailureMessage(e, 'macOS 密钥扫描失败')
-        if (opts.json) console.log(JSON.stringify({ success: false, code: 'DBKEY_SCAN_FAILED', error: msg }))
-        else console.log(chalk.red(`✗ ${msg}`))
+        console.log(chalk.red(`✗ ${msg}`))
         process.exit(1)
       }
     }
